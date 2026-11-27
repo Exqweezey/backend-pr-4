@@ -1,0 +1,89 @@
+name: Kittygram CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kittygram-main
+  cancel-in-progress: false
+
+jobs:
+  kittygram:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: kittygram-ci
+      GATEWAY_PORT: ${{ vars.KITTYGRAM_CI_PORT || '9000' }}
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+      IMAGE_PREFIX: ${{ vars.KITTYGRAM_IMAGE_PREFIX || vars.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and start Kittygram
+        run: |
+          cp .env.example .env
+          sed -i "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env
+          sed -i "s/^DJANGO_SECRET_KEY=$/DJANGO_SECRET_KEY=$(openssl rand -hex 32)/" .env
+          docker compose up --build -d
+
+      - name: Ruff and Django tests on PostgreSQL
+        run: |
+          docker compose exec -T backend pip install --quiet ruff==0.17.6
+          docker compose exec -T backend ruff check .
+          docker compose exec -T backend python manage.py test
+
+      - name: React tests
+        run: docker compose run --rm --no-deps -e CI=true frontend npm test -- --watchAll=false --runInBand
+
+      - name: Start a registry on the runner
+        id: local-registry
+        if: env.IMAGE_PREFIX == ''
+        run: |
+          docker run --rm -d --name "kittygram-registry-${GITHUB_RUN_ID}" \
+            -p 127.0.0.1:5050:5000 registry:2
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --retry-delay 1 --max-time 5 http://localhost:5050/v2/
+          echo 'IMAGE_PREFIX=localhost:5050/pr4' >> "$GITHUB_ENV"
+
+      - name: Publish the three images
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+          for service in backend frontend gateway; do
+            image="kittygram_${service}"
+            docker tag "$image" "$IMAGE_PREFIX/$image:latest"
+            docker push "$IMAGE_PREFIX/$image:latest"
+          done
+
+      - name: Notify Telegram after publication
+        if: env.IMAGE_PREFIX != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram notification skipped because its secrets are unset."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 20 --output /dev/null \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=Kittygram: проверки прошли, три образа опубликованы. $RUN_URL" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
+
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down --volumes
+
+      - name: Stop the runner registry
+        if: always() && steps.local-registry.outcome == 'success'
+        run: docker stop "kittygram-registry-${GITHUB_RUN_ID}"
